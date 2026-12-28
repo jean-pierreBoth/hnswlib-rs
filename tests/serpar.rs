@@ -3,7 +3,7 @@
 //! some testing utilities.  
 //! run with to get output statistics : cargo test --release -- --nocapture --test test_parallel.  
 //! serial test corresponds to random-10nn-euclidean(k=10)
-//! parallel test corresponds to random data in 25 dimensions k = 10, dist Cosine
+//! parallel test corresponds to random data in 25 dimensions k = 10, dist L1
 
 use rand::distr::Uniform;
 use rand::prelude::*;
@@ -214,12 +214,12 @@ mod tests {
         }
         let data_with_id = data.iter().zip(0..data.len()).collect::<Vec<_>>();
         let nb_layer = 16.min((nb_elem as f32).ln().trunc() as usize);
-        let mut hns = Hnsw::<f32, dist::DistDot>::new(
+        let mut hns = Hnsw::<f32, dist::DistL1>::new(
             max_nb_connection,
             nb_elem,
             nb_layer,
             ef_c,
-            dist::DistDot {},
+            dist::DistL1 {},
         );
         // !
         //   hns.set_extend_candidates(true);
@@ -260,7 +260,7 @@ mod tests {
             let brute_neighbours = brute_force_neighbours(
                 knbn,
                 hns.get_point_indexation(),
-                Box::new(dist::DistDot),
+                Box::new(dist::DistL1),
                 &r_vec,
             );
             cpu_time = start.elapsed();

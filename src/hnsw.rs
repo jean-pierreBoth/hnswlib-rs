@@ -4,7 +4,6 @@
 //! Yu. A. Malkov, D.A Yashunin 2016, 2018
 
 use rand::rngs::Xoshiro256PlusPlus;
-use serde::{Deserialize, Serialize};
 
 use cpu_time::ProcessTime;
 use std::time::SystemTime;
@@ -31,12 +30,6 @@ use anndists::dist::distances::Distance;
 
 // TODO
 // Profiling.
-
-/// This unit structure provides the type to instanciate Hnsw with,
-/// to get reload of graph only in the the structure.
-/// It must be associated to the unit structure dist::NoDist for the distance type to provide.
-#[derive(Default, Clone, Copy, Serialize, Deserialize, Debug)]
-pub struct NoData;
 
 /// maximum number of layers
 pub(crate) const NB_LAYER_MAX: u8 = 16; // so max layer is 15!!
