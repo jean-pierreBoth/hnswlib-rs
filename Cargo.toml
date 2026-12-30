@@ -1,6 +1,6 @@
 [package]
 name = "hnsw_rs"
-version = "0.3.5"
+version = "0.3.7"
 edition = "2024"
 description = "Ann based on Hierarchical Navigable Small World Graphs from Yu.A. Malkov and D.A Yashunin"
 documentation = "https://docs.rs/hnsw_rs"
@@ -58,17 +58,16 @@ cfg-if = { version = "1.0" }
 
 num_cpus = { version = "1.17" }
 # for //
-parking_lot = "0.12"
+parking_lot = "0.13"
 rayon = { version = "1.12" }
 
 cpu-time = { version = "1.0" }
 num-traits = { version = "0.2" }
 
 # for hashing . hashbrown still needed beccause of get_key_value(&key)
-hashbrown = { version = "0.15" }
-indexmap = { version = ">= 2.11" }
+hashbrown = { version = "0.17" }
+indexmap = { version = "2.15" }
 
-lazy_static = { version = "1.4" }
 rand = { version = "0.10" }
 
 env_logger = { version = "0.11" }
@@ -82,9 +81,12 @@ mmap-rs = { version = "0.7" }
 
 anyhow = { version = "1.0" }
 
-# anndists = { path = "../anndists" }
-anndists = { version = "0.1" }
+anndists = { path = "../anndists" }
+# anndists = { version = "0.1" }
 # anndists = { git = "https://github.com/jean-pierreBoth/anndists" }
+
+# for safe dump/load (Cf issue 46)
+bytemuck = { version = "1.25", features = ["extern_crate_alloc", "min_const_generics"] }
 
 # for benchmark reading, so the lbrary do not depend on hdf5 nor ndarray
 [dev-dependencies]
@@ -94,7 +96,7 @@ hdf5 = { package = "hdf5-metno", version = "0.15" }
 
 itertools = { version = "0.14" }
 ndarray = { version = ">=0.16.0, <0.18" }
-skiplist = { version = "1.2" }
+skiplist = { version = "2.0" }
 tempfile = { version = "3" }
 
 [profile.release]

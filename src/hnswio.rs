@@ -16,7 +16,7 @@
 // and layer (u8) and rank_in_layer:i32.
 // In the data file the point dump consist in the triplet: (MAGICDATAP, origin_id , array of values.)
 //
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::atomic::{AtomicUsize, Ordering};
 //
 use std::time::SystemTime;
@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::collections::HashMap;
 
 use anyhow::*;
+use bytemuck::{Pod, Zeroable, allocation};
 use std::any::type_name;
 
 use anndists::dist::distances::*;
@@ -74,6 +75,21 @@ pub enum DumpMode {
 pub(crate) trait HnswIoT {
     fn dump(&self, mode: DumpMode, dumpinit: &mut DumpInit) -> anyhow::Result<i32>;
 }
+
+/// This unit structure provides the type to instanciate Hnsw with,
+/// to get reload of graph only in the the structure.
+/// It must be associated to the unit structure dist::NoDist for the distance type to provide.
+/// Dump Reload requires data type statisfy bytemuck::Pod (Cf issue 46)
+#[derive(Default, Clone, Copy, Serialize, Deserialize, Debug)]
+pub struct NoData;
+
+unsafe impl Zeroable for NoData {
+    fn zeroed() -> NoData {
+        NoData {}
+    }
+}
+
+unsafe impl Pod for NoData {}
 
 /// Describe options accessible for reload
 ///
@@ -429,7 +445,15 @@ impl HnswIo {
     /// reload a previously dumped hnsw structure
     pub fn load_hnsw<'b, 'a, T, D>(&'a mut self) -> Result<Hnsw<'b, T, D>>
     where
-        T: 'static + Serialize + DeserializeOwned + Clone + Sized + Send + Sync + std::fmt::Debug,
+        T: 'static
+            + Serialize
+            + DeserializeOwned
+            + Clone
+            + Sized
+            + Send
+            + Sync
+            + Pod
+            + std::fmt::Debug,
         D: Distance<T> + Default + Send + Sync,
         'a: 'b,
     {
@@ -530,7 +554,15 @@ impl HnswIo {
     ///
     pub fn load_hnsw_with_dist<'b, 'a, T, D>(&'a self, f: D) -> anyhow::Result<Hnsw<'b, T, D>>
     where
-        T: 'static + Serialize + DeserializeOwned + Clone + Sized + Send + Sync + std::fmt::Debug,
+        T: 'static
+            + Serialize
+            + DeserializeOwned
+            + Clone
+            + Sized
+            + Send
+            + Sync
+            + Pod
+            + std::fmt::Debug,
         D: Distance<T> + Send + Sync,
         'a: 'b,
     {
@@ -620,7 +652,15 @@ impl HnswIo {
         data_in: &mut dyn Read,
     ) -> anyhow::Result<PointIndexation<'b, T>>
     where
-        T: 'static + Serialize + DeserializeOwned + Clone + Sized + Send + Sync + std::fmt::Debug,
+        T: 'static
+            + Serialize
+            + DeserializeOwned
+            + Clone
+            + Sized
+            + Send
+            + Sync
+            + Pod
+            + std::fmt::Debug,
         'a: 'b,
     {
         //
@@ -800,7 +840,7 @@ impl HnswIo {
         point_use_mmap: bool,
     ) -> Result<(Arc<Point<'b, T>>, Vec<Vec<Neighbour>>)>
     where
-        T: 'static + DeserializeOwned + Clone + Sized + Send + Sync + std::fmt::Debug,
+        T: 'static + DeserializeOwned + Clone + Sized + Send + Sync + Pod + std::fmt::Debug,
         'a: 'b,
     {
         //
@@ -823,7 +863,7 @@ impl HnswIo {
                 Point::<T>::new(v.unwrap(), origin_id, p_id)
             }
             true => {
-                skip_point_data(origin_id, data_in, descr)?; // keep cohrence between data file and graph file!
+                skip_point_data::<T>(origin_id, data_in, descr)?; // keep cohrence between data file and graph file!
                 debug!("constructing point from datamap, dataid : {:?}", origin_id);
                 let s: Option<&'b [T]> = self.datamap.as_ref().unwrap().get_data::<T>(&origin_id);
                 Point::<T>::new_from_mmap(s.unwrap(), origin_id, p_id)
@@ -1161,7 +1201,7 @@ fn load_point_data<T>(
     descr: &Description,
 ) -> Result<Vec<T>>
 where
-    T: 'static + DeserializeOwned + Clone + Sized + Send + Sync,
+    T: 'static + DeserializeOwned + Clone + Sized + Send + Sync + Pod,
 {
     //
     trace!("load_point_data , origin id : {}", origin_id);
@@ -1189,6 +1229,13 @@ where
     data_in.read_exact(&mut it_slice)?;
     let serialized_len = u64::from_ne_bytes(it_slice);
     trace!("serialized len to reload {:?}", serialized_len);
+    if size_of::<T>() != 0 {
+        // avoid case NoData
+        assert_eq!(
+            serialized_len,
+            descr.dimension as u64 * size_of::<T>() as u64
+        );
+    }
     let mut v_serialized = vec![0; serialized_len as usize];
     data_in.read_exact(&mut v_serialized)?;
 
@@ -1199,10 +1246,8 @@ where
                 std::process::exit(1);
             }
             3 | 4 => {
-                let slice_t = unsafe {
-                    std::slice::from_raw_parts(v_serialized.as_ptr() as *const T, descr.dimension)
-                };
-                slice_t.to_vec()
+                let v: Vec<T> = allocation::pod_collect_to_vec(&v_serialized);
+                v
             }
             _ => {
                 error!(
@@ -1220,7 +1265,8 @@ where
 } // end of load_point_data
 
 // We need to maintain coherence in data and graph stream, so we read to keep in phase
-fn skip_point_data(origin_id: usize, data_in: &mut dyn Read, _descr: &Description) -> Result<()> {
+// we need sizeof<T> to check coherence between serialized length against dimension and type
+fn skip_point_data<T>(origin_id: usize, data_in: &mut dyn Read, descr: &Description) -> Result<()> {
     //
     let mut it_slice = [0u8; std::mem::size_of::<u32>()];
     data_in.read_exact(&mut it_slice)?;
@@ -1246,6 +1292,10 @@ fn skip_point_data(origin_id: usize, data_in: &mut dyn Read, _descr: &Descriptio
     trace!(
         "skip_point_data : serialized len to reload {:?}",
         serialized_len
+    );
+    assert_eq!(
+        serialized_len,
+        descr.dimension as u64 * size_of::<T>() as u64
     );
     let mut v_serialized = vec![0; serialized_len as usize];
     data_in.read_exact(&mut v_serialized)?;
@@ -1405,8 +1455,7 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync> HnswIoT for PointInd
             debug!("dumping layer {:?}, nb_point {:?}", i, nb_point);
             graphout.write_all(&MAGICLAYER.to_ne_bytes())?;
             graphout.write_all(&nb_point.to_ne_bytes())?;
-            for j in 0..layers[i].len() {
-                let point = &layers[i][j];
+            for (j, point) in layers[i].iter().enumerate() {
                 assert_eq!(point.get_point_id(), PointId(i as u8, j as i32));
                 if point.is_live() {
                     nb_dead_neighbours +=
