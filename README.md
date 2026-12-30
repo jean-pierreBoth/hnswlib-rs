@@ -98,9 +98,64 @@ The main parameters occuring in constructing the graph or in searching are:
     As a rule of thumb could be between the number of neighbours we will ask for (knbn arg in search method) and max_nb_connection.
 
 * keep_pruned and extend_candidates.  
-    These parameters are described in the paper by Malkov and Yashunin can be used to
-    modify the search strategy. The interested user should check the paper to see the impact. By default
-    the values are as recommended in the paper.
+    These options modify neighbor selection during HNSW construction and
+    insertion. Both default to false. MERIT deletion repair has its own
+    per-edge pruning and does not use `keep_pruned`.
+
+## MERIT-style deletion
+
+An index can delete a point by its external ID while retaining a searchable
+graph. `delete_merit` uses bounded search to recover incoming neighbors at each
+layer, constructs a local `k_r`-MST repair graph, and invalidates stale edges
+using target generations, following [MERIT](https://arxiv.org/abs/2607.29173).
+The repair assumes a finite, nonnegative, symmetric distance.
+
+```rust
+# use hnsw_rs::prelude::*;
+# use anndists::dist::DistL2;
+let mut index = Hnsw::<f32, DistL2>::new(24, 100, 16, 128, DistL2 {});
+index.insert_slice((&[1.0, 2.0], 42));
+let deleted = index.delete_merit(42, 48, 2)?;
+// For multiple IDs, plan independent repairs and commit distinct rows in parallel.
+let count = index.delete_batch_merit(&[43, 44], 48, 2)?;
+# Ok::<(), String>(())
+```
+
+Deletion requires exclusive access to the index. `delete_batch_merit` processes
+bounded chunks sequentially and uses Rayon to parallelize per-point repair
+planning and independent adjacency-row updates within each chunk. Proposals
+for the same row are applied in order, pruning after each insertion that would
+exceed the layer's degree bound. Rows for different points can be repaired in
+parallel; different layers of the same point share a lock and are serialized.
+Plans within a chunk use a common graph snapshot, so batching does not promise
+the same graph as deleting each point sequentially. This is a layered HNSW
+adaptation of MERIT's per-edge repair, rather than a reproduction of an
+unspecified `InsertAndPrune` implementation from the paper.
+
+MERIT repair uses per-edge diversity pruning without a `keep_pruned` refill.
+It is independent of the index's `keep_pruned` setting, which continues to
+control ordinary HNSW insertion. Graph construction and insertion retain their
+existing behavior and defaults.
+External IDs must be unique for deletion; deleting an absent ID returns
+`Ok(false)`, and a batch ignores repeated or absent IDs. A lookup table is built
+on the first deletion and maintained for later insertions. Deleted slots and
+their vectors remain allocated in memory;
+the existing dump format writes a compact snapshot of live points and edges,
+remapping internal IDs, so reloading the snapshot discards deleted slots.
+Point IDs obtained before a dump should therefore not be used as IDs in a
+reloaded index; external IDs remain unchanged.
+
+For a Fashion-MNIST benchmark deleting 0.1% and 5% of points against fresh
+survivor-only rebuilds, download `fashion-mnist-784-euclidean.hdf5` outside
+the repository and run:
+
+```sh
+cargo run --release --example merit_fashion -- /path/to/fashion-mnist-784-euclidean.hdf5
+```
+
+Optional positional arguments set `M` and `ef_construction` (defaults 32 and
+128). Add `scaling` after those arguments to compare one and 16 repair threads
+from the same saved graph, for example `...hdf5 32 128 scaling`.
 
 ## Benchmarks and Examples [(examples)](./examples)
 

@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::channel;
 
 use std::any::type_name;
@@ -42,6 +43,86 @@ pub struct PointId(pub u8, pub i32);
 /// Can be the rank of data in an array, a hash value or anything that permits
 /// retrieving the data.
 pub type DataId = usize;
+
+type MeritRow<'b, T> = (Arc<Point<'b, T>>, usize, Vec<(Arc<Point<'b, T>>, f32)>);
+
+// A min-heap by distance, with the same distance-only tie behavior as the
+// negative-distance heap used by `select_neighbours`.
+struct MeritHeapEdge<'b, T: Clone + Send + Sync> {
+    edge: Arc<PointWithOrder<'b, T>>,
+}
+
+impl<T: Clone + Send + Sync> PartialEq for MeritHeapEdge<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.edge.dist_to_ref == other.edge.dist_to_ref
+    }
+}
+
+impl<T: Clone + Send + Sync> Eq for MeritHeapEdge<'_, T> {}
+
+impl<T: Clone + Send + Sync> PartialOrd for MeritHeapEdge<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: Clone + Send + Sync> Ord for MeritHeapEdge<'_, T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .edge
+            .dist_to_ref
+            .partial_cmp(&self.edge.dist_to_ref)
+            .expect("NaN distance")
+    }
+}
+
+// Select the k closest attached vertices without sorting the whole tree for
+// the usual small k. If a distance tie could affect the result, fall back to
+// the original full sort so its tie behavior is preserved.
+fn merit_closest_parents<F>(tree: &[usize], k: usize, distance: F) -> Vec<usize>
+where
+    F: Fn(usize) -> f32,
+{
+    if k == 0 {
+        return Vec::new();
+    }
+    if k >= tree.len() || k > 8 {
+        let mut all = tree.to_vec();
+        all.sort_unstable_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        all.truncate(k);
+        return all;
+    }
+    let mut closest: Vec<usize> = Vec::with_capacity(k + 1);
+    let mut tied = false;
+    for &parent in tree {
+        let d = distance(parent);
+        let mut position = closest.len();
+        for (index, &other) in closest.iter().enumerate() {
+            match d.total_cmp(&distance(other)) {
+                Ordering::Less => {
+                    position = index;
+                    break;
+                }
+                Ordering::Equal => tied = true,
+                Ordering::Greater => {}
+            }
+        }
+        if position < k {
+            closest.insert(position, parent);
+            if closest.len() > k {
+                closest.pop();
+            }
+        }
+    }
+    if tied {
+        let mut all = tree.to_vec();
+        all.sort_unstable_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        all.truncate(k);
+        all
+    } else {
+        closest
+    }
+}
 
 pub type PointDistance<T> = Box<dyn Distance<T>>;
 
@@ -161,6 +242,8 @@ pub struct Point<'b, T: Clone + Send + Sync> {
     origin_id: DataId,
     /// a point id identifying point as stored in our structure
     p_id: PointId,
+    // Even generations are live; odd generations represent deleted slots.
+    generation: Arc<AtomicU64>,
     /// neighbours info
     pub(crate) neighbours: Arc<RwLock<Vec<Vec<Arc<PointWithOrder<'b, T>>>>>>,
 }
@@ -176,6 +259,7 @@ impl<'b, T: Clone + Send + Sync> Point<'b, T> {
             data: PointData::new_v(v),
             origin_id,
             p_id,
+            generation: Arc::new(AtomicU64::new(0)),
             neighbours: Arc::new(RwLock::new(neighbours)),
         }
     }
@@ -190,6 +274,7 @@ impl<'b, T: Clone + Send + Sync> Point<'b, T> {
             data: PointData::new_s(s),
             origin_id,
             p_id,
+            generation: Arc::new(AtomicU64::new(0)),
             neighbours: Arc::new(RwLock::new(neighbours)),
         }
     }
@@ -197,6 +282,10 @@ impl<'b, T: Clone + Send + Sync> Point<'b, T> {
     /// get a reference to vector data
     pub fn get_v(&self) -> &[T] {
         self.data.get_v()
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.generation.load(AtomicOrdering::Acquire) & 1 == 0
     }
 
     /// return coordinates in indexation
@@ -221,6 +310,9 @@ impl<'b, T: Clone + Send + Sync> Point<'b, T> {
             if nb_ngbh > 0usize {
                 neighbours.reserve(nb_ngbh);
                 for pointwo in &ref_neighbours[i] {
+                    if !pointwo.is_valid() {
+                        continue;
+                    }
                     neighbours.push(Neighbour::new(
                         pointwo.point_ref.get_origin_id(),
                         pointwo.dist_to_ref,
@@ -261,6 +353,7 @@ pub(crate) struct PointWithOrder<'b, T: Clone + Send + Sync> {
     point_ref: Arc<Point<'b, T>>,
     /// The distance to a point_ref to the request point (not represented in the structure)
     dist_to_ref: f32,
+    generation: u64,
 }
 
 impl<T: Clone + Send + Sync> PartialEq for PointWithOrder<'_, T> {
@@ -294,7 +387,13 @@ impl<'b, T: Clone + Send + Sync> PointWithOrder<'b, T> {
         PointWithOrder {
             point_ref: Arc::clone(point_ref),
             dist_to_ref,
+            generation: point_ref.generation.load(AtomicOrdering::Acquire),
         }
+    }
+
+    fn is_valid(&self) -> bool {
+        let current = self.point_ref.generation.load(AtomicOrdering::Acquire);
+        current & 1 == 0 && self.generation == current
     }
 } // end of impl block
 
@@ -392,6 +491,8 @@ pub struct PointIndexation<'b, T: Clone + Send + Sync> {
     pub(crate) max_layer: usize,
     /// needs at least one representation of points. points_by_layers\[i\] gives the points in layer i
     pub(crate) points_by_layer: Arc<RwLock<Vec<Layer<'b, T>>>>,
+    pub(crate) origin_lookup: RwLock<HashMap<DataId, Vec<Arc<Point<'b, T>>>>>,
+    pub(crate) origin_lookup_active: AtomicBool,
     /// utility to generate a level
     pub(crate) layer_g: LayerGenerator,
     /// number of points in indexed structure
@@ -457,6 +558,8 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
             max_nb_connection,
             max_layer,
             points_by_layer: Arc::new(RwLock::new(points_by_layer)),
+            origin_lookup: RwLock::new(HashMap::new()),
+            origin_lookup_active: AtomicBool::new(false),
             layer_g,
             nb_point: Arc::new(RwLock::new(0)),
             entry_point: Arc::new(RwLock::new(None)),
@@ -508,6 +611,13 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
             trace!("definitive pushing of point {:?}", p_id);
             points_by_layer_ref[p_id.0 as usize].push(Arc::clone(&new_point));
         } // close write lock on points_by_layer
+        if self.origin_lookup_active.load(AtomicOrdering::Acquire) {
+            self.origin_lookup
+                .write()
+                .entry(origin_id)
+                .or_default()
+                .push(new_point.clone());
+        }
         //
         let nb_point;
         {
@@ -558,7 +668,10 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
     pub fn get_layer_nb_point(&self, layer: usize) -> usize {
         let nb_layer = self.points_by_layer.read().len();
         if layer < nb_layer {
-            self.points_by_layer.read()[layer].len()
+            self.points_by_layer.read()[layer]
+                .iter()
+                .filter(|p| p.is_live())
+                .count()
         } else {
             0
         }
@@ -583,11 +696,12 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
         }
         let p: usize = std::convert::TryFrom::try_from(p_id.1).unwrap();
         let l = p_id.0 as usize;
-        if p_id.0 <= self.get_max_level_observed() && p < self.get_layer_nb_point(l) {
-            Some(self.points_by_layer.read()[l][p].get_v().to_vec())
-        } else {
-            None
-        }
+        self.points_by_layer
+            .read()
+            .get(l)
+            .and_then(|layer| layer.get(p))
+            .filter(|point| point.is_live())
+            .map(|point| point.get_v().to_vec())
     } // end of get_point_data
 
     /// returns (**by Arc::clone**) the point given it PointId, or None if PointId is not coherent.  
@@ -601,11 +715,12 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
         }
         let p: usize = std::convert::TryFrom::try_from(p_id.1).unwrap();
         let l = p_id.0 as usize;
-        if p_id.0 <= self.get_max_level_observed() && p < self.get_layer_nb_point(l) {
-            Some(self.points_by_layer.read()[l][p].clone())
-        } else {
-            None
-        }
+        self.points_by_layer
+            .read()
+            .get(l)
+            .and_then(|layer| layer.get(p))
+            .filter(|point| point.is_live())
+            .cloned()
     } // end of get_point
 
     /// get an iterator on the points stored in a given layer
@@ -620,7 +735,6 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
 /// The iteration begins at level 0 (most populated level) and goes upward in levels.
 /// The iterator takes a ReadGuard on the PointIndexation structure
 pub struct IterPoint<'a, 'b, T: Clone + Send + Sync + 'b> {
-    point_indexation: &'a PointIndexation<'b, T>,
     pi_guard: RwLockReadGuard<'a, Vec<Layer<'b, T>>>,
     layer: i64,
     slot_in_layer: i64,
@@ -630,7 +744,6 @@ impl<'a, 'b, T: Clone + Send + Sync> IterPoint<'a, 'b, T> {
     pub fn new(point_indexation: &'a PointIndexation<'b, T>) -> Self {
         let pi_guard: RwLockReadGuard<Vec<Layer<'b, T>>> = point_indexation.points_by_layer.read();
         IterPoint {
-            point_indexation,
             pi_guard,
             layer: -1,
             slot_in_layer: -1,
@@ -647,32 +760,20 @@ impl<'b, T: Clone + Send + Sync> Iterator for IterPoint<'_, 'b, T> {
             self.layer = 0;
             self.slot_in_layer = 0;
         }
-        if (self.slot_in_layer as usize) < self.pi_guard[self.layer as usize].len() {
-            let slot = self.slot_in_layer as usize;
-            self.slot_in_layer += 1;
-            Some(self.pi_guard[self.layer as usize][slot].clone())
-        } else {
-            self.slot_in_layer = 0;
-            self.layer += 1;
-            // must reach a non empty layer if possible
-            let entry_point_ref = self.point_indexation.entry_point.read();
-            let points_by_layer = self.point_indexation.points_by_layer.read();
-            let entry_point_level = entry_point_ref.as_ref().unwrap().p_id.0;
-            while (self.layer as u8) <= entry_point_level
-                && points_by_layer[self.layer as usize].is_empty()
-            {
-                self.layer += 1;
-            }
-            // now here either  (self.layer as u8) > self.point_indexation.max_level_observed
-            // or self.point_indexation.points_by_layer[self.layer as usize ].len() > 0
-            if (self.layer as u8) <= entry_point_level {
+        while (self.layer as usize) < self.pi_guard.len() {
+            if (self.slot_in_layer as usize) < self.pi_guard[self.layer as usize].len() {
                 let slot = self.slot_in_layer as usize;
                 self.slot_in_layer += 1;
-                Some(points_by_layer[self.layer as usize][slot].clone())
+                let point = self.pi_guard[self.layer as usize][slot].clone();
+                if point.is_live() {
+                    return Some(point);
+                }
             } else {
-                None
+                self.slot_in_layer = 0;
+                self.layer += 1;
             }
         }
+        None
     } // end of next
 } // end of impl Iterator
 
@@ -711,13 +812,15 @@ impl<'b, T: Clone + Send + Sync + 'b> Iterator for IterPointLayer<'_, 'b, T> {
     type Item = Arc<Point<'b, T>>;
     //
     fn next(&mut self) -> Option<Self::Item> {
-        if (self.slot_in_layer) < self.pi_guard[self.layer].len() {
+        while (self.slot_in_layer) < self.pi_guard[self.layer].len() {
             let slot = self.slot_in_layer;
             self.slot_in_layer += 1;
-            Some(self.pi_guard[self.layer][slot].clone())
-        } else {
-            None
+            let point = self.pi_guard[self.layer][slot].clone();
+            if point.is_live() {
+                return Some(point);
+            }
         }
+        None
     } // end of next
 } // end of impl Iterator
 
@@ -832,9 +935,10 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
     pub fn get_distance_name(&self) -> String {
         type_name::<D>().to_string()
     }
-    /// set the flag asking to keep pruned vectors by Navarro's heuristic (see Paper).
+    /// Set the flag asking to keep pruned vectors during HNSW insertion.
     /// It can be useful for small datasets where the pruning can make it difficult
-    /// to get the exact number of neighbours asked for.
+    /// to get the exact number of neighbours asked for. MERIT deletion repair
+    /// uses its own pruning and does not use this setting.
     pub fn set_keeping_pruned(&mut self, flag: bool) {
         self.keep_pruned = flag;
     }
@@ -999,6 +1103,9 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
                 neighbours_c_l.len()
             );
             for e in neighbours_c_l {
+                if !e.is_valid() {
+                    continue;
+                }
                 // HERE WE sEE THAT neighbours should be stored as PointIdWithOrder !!
                 // CAVEAT what if several point_id with same distance to ref point?
                 if !visited_point_id.contains_key(&e.point_ref.p_id) {
@@ -1251,6 +1358,7 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
                     // fix from vidaunited (https://github.com/vidaunited), store potential reverse neighbout at correct layer
                     // This potential reverse add provide a symetric edge only if new_point is sufficiently close to q_point from q_point point of view
                     let l_n = l as usize;
+                    q_point_neighbours[l_n].retain(|edge| edge.is_valid());
                     let already = q_point_neighbours[l_n]
                         .iter()
                         .position(|old| old.point_ref.p_id == new_point.p_id);
@@ -1286,6 +1394,406 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
 
     pub fn get_point_indexation(&self) -> &PointIndexation<'b, T> {
         &self.layer_indexed_points
+    }
+
+    /// Delete one external ID using a layer-wise MERIT-style local repair.
+    /// Repair proposals are inserted and pruned one edge at a time; independent
+    /// adjacency rows are processed in parallel. The HNSW `keep_pruned`
+    /// insertion setting does not alter deletion repair.
+    /// Requires exclusive access; graph slots are retained until the index is dropped.
+    pub fn delete_merit(
+        &mut self,
+        id: DataId,
+        repair_beam: usize,
+        repair_degree: usize,
+    ) -> Result<bool, String> {
+        if repair_beam == 0 || repair_degree == 0 {
+            return Err("repair beam and degree must be positive".into());
+        }
+        if !self
+            .layer_indexed_points
+            .origin_lookup_active
+            .load(AtomicOrdering::Acquire)
+        {
+            let points = self.layer_indexed_points.points_by_layer.read();
+            let mut lookup = self.layer_indexed_points.origin_lookup.write();
+            for point in points.iter().flatten().filter(|p| p.is_live()) {
+                lookup
+                    .entry(point.origin_id)
+                    .or_default()
+                    .push(point.clone());
+            }
+            self.layer_indexed_points
+                .origin_lookup_active
+                .store(true, AtomicOrdering::Release);
+        }
+        let deleted = {
+            let lookup = self.layer_indexed_points.origin_lookup.read();
+            let Some(matches) = lookup.get(&id) else {
+                return Ok(false);
+            };
+            if matches.len() != 1 {
+                return Err("external ID is not unique".into());
+            }
+            matches[0].clone()
+        };
+        let points = self.layer_indexed_points.points_by_layer.read();
+        let current_entry = self.layer_indexed_points.entry_point.read().clone();
+        let replacement = if current_entry
+            .as_ref()
+            .is_some_and(|p| p.p_id == deleted.p_id)
+        {
+            points
+                .iter()
+                .rev()
+                .flat_map(|v| v.iter())
+                .find(|p| p.is_live() && p.p_id != deleted.p_id)
+                .cloned()
+        } else {
+            current_entry
+        };
+        drop(points);
+
+        let snapshot: Vec<Vec<Arc<Point<'b, T>>>> = deleted
+            .neighbours
+            .read()
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter(|edge| edge.is_valid())
+                    .map(|edge| edge.point_ref.clone())
+                    .collect()
+            })
+            .collect();
+        deleted.generation.fetch_add(1, AtomicOrdering::AcqRel);
+        self.layer_indexed_points.origin_lookup.write().remove(&id);
+        *self.layer_indexed_points.entry_point.write() = replacement.clone();
+        *self.layer_indexed_points.nb_point.write() -= 1;
+        if let Some(entry) = replacement {
+            for layer in 0..=deleted.p_id.0.min(entry.p_id.0) as usize {
+                let mut candidates: HashMap<PointId, Arc<Point<'b, T>>> = HashMap::new();
+                for p in &snapshot[layer] {
+                    if p.is_live() && p.p_id != deleted.p_id {
+                        candidates.insert(p.p_id, p.clone());
+                    }
+                }
+                let found = self.search_layer(
+                    deleted.get_v(),
+                    entry.clone(),
+                    repair_beam,
+                    layer as u8,
+                    None,
+                );
+                for p in found {
+                    if p.point_ref.neighbours.read()[layer]
+                        .iter()
+                        .any(|e| e.point_ref.p_id == deleted.p_id)
+                    {
+                        candidates.insert(p.point_ref.p_id, p.point_ref.clone());
+                    }
+                }
+                let mut candidates: Vec<_> = candidates.into_values().collect();
+                candidates.sort_by_key(|p| p.p_id);
+                let plans = self.merit_plan_layer(&candidates, &entry, layer, repair_degree, true);
+                self.merit_apply_plans(plans);
+            }
+        }
+        for row in deleted.neighbours.write().iter_mut() {
+            row.clear();
+        }
+        Ok(true)
+    }
+
+    /// Delete a batch with Rayon-parallel repair planning and conflict-free row commits.
+    /// Within each row, insert and prune each proposed edge in order. Candidate
+    /// plans in the same chunk use a shared snapshot, so this may produce a
+    /// different graph than deleting the same points one at a time.
+    /// Missing and repeated input IDs are ignored; ambiguous IDs in the index are rejected.
+    /// The operation requires exclusive access and processes bounded chunks sequentially.
+    pub fn delete_batch_merit(
+        &mut self,
+        ids: &[DataId],
+        repair_beam: usize,
+        repair_degree: usize,
+    ) -> Result<usize, String> {
+        if repair_beam == 0 || repair_degree == 0 {
+            return Err("repair beam and degree must be positive".into());
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if !self
+            .layer_indexed_points
+            .origin_lookup_active
+            .load(AtomicOrdering::Acquire)
+        {
+            let points = self.layer_indexed_points.points_by_layer.read();
+            let mut lookup = self.layer_indexed_points.origin_lookup.write();
+            for point in points.iter().flatten().filter(|p| p.is_live()) {
+                lookup
+                    .entry(point.origin_id)
+                    .or_default()
+                    .push(point.clone());
+            }
+            self.layer_indexed_points
+                .origin_lookup_active
+                .store(true, AtomicOrdering::Release);
+        }
+        let victims = {
+            let lookup = self.layer_indexed_points.origin_lookup.read();
+            let mut seen = HashSet::new();
+            let mut victims = Vec::new();
+            for id in ids {
+                if !seen.insert(*id) {
+                    continue;
+                }
+                if let Some(points) = lookup.get(id) {
+                    if points.len() != 1 {
+                        return Err("external ID is not unique".into());
+                    }
+                    victims.push(points[0].clone());
+                }
+            }
+            victims
+        };
+        for chunk in victims.chunks(64) {
+            let snapshots: Vec<Vec<Vec<Arc<Point<'b, T>>>>> = chunk
+                .iter()
+                .map(|deleted| {
+                    deleted
+                        .neighbours
+                        .read()
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .filter(|edge| edge.is_valid())
+                                .map(|edge| edge.point_ref.clone())
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            for deleted in chunk {
+                deleted.generation.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            {
+                let mut lookup = self.layer_indexed_points.origin_lookup.write();
+                for deleted in chunk {
+                    lookup.remove(&deleted.origin_id);
+                }
+            }
+            *self.layer_indexed_points.nb_point.write() -= chunk.len();
+            let old_entry = self.layer_indexed_points.entry_point.read().clone();
+            let entry = if old_entry.as_ref().is_some_and(|p| !p.is_live()) {
+                self.layer_indexed_points
+                    .points_by_layer
+                    .read()
+                    .iter()
+                    .rev()
+                    .flat_map(|v| v.iter())
+                    .find(|p| p.is_live())
+                    .cloned()
+            } else {
+                old_entry
+            };
+            *self.layer_indexed_points.entry_point.write() = entry.clone();
+            if let Some(entry) = entry {
+                let plans: Vec<Vec<MeritRow<'b, T>>> = chunk
+                    .par_iter()
+                    .zip(snapshots.par_iter())
+                    .map(|(deleted, snapshot)| {
+                        let mut plans = Vec::new();
+                        for layer in 0..=deleted.p_id.0.min(entry.p_id.0) as usize {
+                            let mut candidates = HashMap::new();
+                            for p in &snapshot[layer] {
+                                if p.is_live() {
+                                    candidates.insert(p.p_id, p.clone());
+                                }
+                            }
+                            let found = self.search_layer(
+                                deleted.get_v(),
+                                entry.clone(),
+                                repair_beam,
+                                layer as u8,
+                                None,
+                            );
+                            for p in found {
+                                if p.point_ref.neighbours.read()[layer]
+                                    .iter()
+                                    .any(|e| e.point_ref.p_id == deleted.p_id)
+                                {
+                                    candidates.insert(p.point_ref.p_id, p.point_ref.clone());
+                                }
+                            }
+                            let mut candidates: Vec<_> = candidates.into_values().collect();
+                            candidates.sort_by_key(|p| p.p_id);
+                            plans.extend(self.merit_plan_layer(
+                                &candidates,
+                                &entry,
+                                layer,
+                                repair_degree,
+                                false,
+                            ));
+                        }
+                        plans
+                    })
+                    .collect();
+                self.merit_apply_plans(plans.into_iter().flatten().collect());
+            }
+            for deleted in chunk {
+                for row in deleted.neighbours.write().iter_mut() {
+                    row.clear();
+                }
+            }
+        }
+        Ok(victims.len())
+    }
+
+    fn merit_plan_layer(
+        &self,
+        nodes: &[Arc<Point<'b, T>>],
+        entry: &Arc<Point<'b, T>>,
+        layer: usize,
+        k: usize,
+        parallel_distances: bool,
+    ) -> Vec<MeritRow<'b, T>> {
+        let n = nodes.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        // One calculation per unordered candidate pair; batches parallelize
+        // across deleted points, while a single deletion parallelizes rows.
+        let calculate_row = |i| {
+            (0..i)
+                .map(|j| self.dist_f.eval(nodes[i].get_v(), nodes[j].get_v()))
+                .collect()
+        };
+        let distances: Vec<Vec<f32>> = if parallel_distances {
+            (0..n).into_par_iter().map(calculate_row).collect()
+        } else {
+            (0..n).map(calculate_row).collect()
+        };
+        let distance = |i: usize, j: usize| {
+            if i == j {
+                0.0
+            } else if i > j {
+                distances[i][j]
+            } else {
+                distances[j][i]
+            }
+        };
+        let root = (0..n)
+            .map(|i| (i, self.dist_f.eval(nodes[i].get_v(), entry.get_v())))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0;
+        let mut tree = vec![root];
+        let mut attached = vec![false; n];
+        attached[root] = true;
+        let mut best: Vec<f32> = (0..n).map(|i| distance(i, root)).collect();
+        let mut plans: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+        while tree.len() < n {
+            let next = (0..n)
+                .filter(|&i| !attached[i])
+                .min_by(|&a, &b| best[a].total_cmp(&best[b]))
+                .unwrap();
+            let parents = merit_closest_parents(&tree, k, |parent| distance(next, parent));
+            for parent in parents {
+                let d = distance(next, parent);
+                plans[next].push((parent, d));
+                plans[parent].push((next, d));
+            }
+            attached[next] = true;
+            tree.push(next);
+            for i in 0..n {
+                if !attached[i] {
+                    best[i] = best[i].min(distance(i, next));
+                }
+            }
+        }
+        // Each plan proposes changes to one adjacency row.
+        nodes
+            .iter()
+            .cloned()
+            .zip(plans)
+            .map(|(source, additions)| {
+                (
+                    source,
+                    layer,
+                    additions
+                        .into_iter()
+                        .map(|(i, d)| (nodes[i].clone(), d))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn merit_apply_plans(&self, plans: Vec<MeritRow<'b, T>>) {
+        let mut rows: HashMap<(PointId, usize), MeritRow<'b, T>> = HashMap::new();
+        for (source, layer, additions) in plans {
+            rows.entry((source.p_id, layer))
+                .or_insert_with(|| (source, layer, Vec::new()))
+                .2
+                .extend(additions);
+        }
+        let rows: Vec<_> = rows.into_values().collect();
+        // Updates to one row retain proposal order; distinct rows can be
+        // updated concurrently because pruning reads vectors, not other rows.
+        // Different layers of one point share its lock and serialize safely.
+        rows.par_iter().for_each(|(source, layer, additions)| {
+            self.merit_add_edges(source, additions, *layer);
+        });
+    }
+
+    fn merit_add_edges(
+        &self,
+        source: &Arc<Point<'b, T>>,
+        additions: &[(Arc<Point<'b, T>>, f32)],
+        layer: usize,
+    ) {
+        let mut rows = source.neighbours.write();
+        let row = &mut rows[layer];
+        row.retain(|e| e.is_valid());
+        let limit = if layer == 0 {
+            2 * self.max_nb_connection
+        } else {
+            self.max_nb_connection
+        };
+        let mut candidates: BinaryHeap<MeritHeapEdge<'b, T>> = BinaryHeap::new();
+        let mut selected: Vec<Arc<PointWithOrder<'b, T>>> = Vec::with_capacity(limit);
+        for (target, distance) in additions {
+            if !row.iter().any(|e| e.point_ref.p_id == target.p_id) {
+                row.push(Arc::new(PointWithOrder::new(target, *distance)));
+            }
+            if row.len() <= limit {
+                row.sort_unstable();
+                continue;
+            }
+
+            candidates.clear();
+            selected.clear();
+            for edge in row.iter() {
+                candidates.push(MeritHeapEdge { edge: edge.clone() });
+            }
+            while selected.len() < limit {
+                let Some(candidate) = candidates.pop() else {
+                    break;
+                };
+                let candidate_point = &candidate.edge.point_ref;
+                let blocked = selected.iter().any(|other| {
+                    let other_point = &other.point_ref;
+                    self.dist_f
+                        .eval(candidate_point.get_v(), other_point.get_v())
+                        <= candidate.edge.dist_to_ref
+                });
+                if !blocked {
+                    selected.push(candidate.edge);
+                }
+            }
+            selected.sort_unstable();
+            std::mem::swap(row, &mut selected);
+        }
     }
 
     // This is best explained in : Navarro. Searching in metric spaces by spatial approximation.
@@ -1339,6 +1847,9 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
             for (_p_id, p_point) in candidates_set.iter() {
                 let n_p_layer = &p_point.neighbours.read()[layer as usize];
                 for q in n_p_layer {
+                    if !q.is_valid() {
+                        continue;
+                    }
                     if !candidates_set.contains_key(&q.point_ref.p_id)
                         && !new_candidates_set.contains_key(&q.point_ref.p_id)
                     {
@@ -1510,6 +2021,9 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
             {
                 let neighbours = &pivot.neighbours.read()[layer as usize];
                 for n in neighbours {
+                    if !n.is_valid() {
+                        continue;
+                    }
                     // get the lowest  distance point.
                     let tmp_dist = self.dist_f.eval(data, n.point_ref.data.get_v());
                     if tmp_dist < dist_to_entry {
@@ -1527,13 +2041,7 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
         let ef = ef_arg.max(knbn);
         log::debug!("pivot changed , current pivot {:?}", pivot.get_point_id());
         // search lowest non empty layer (in case of search with incomplete lower layer at beginning of hnsw filling)
-        let mut l = 0u8;
-        let layer_to_search = loop {
-            if self.get_point_indexation().get_layer_nb_point(l as usize) > 0 {
-                break l;
-            }
-            l += 1;
-        };
+        let layer_to_search = 0u8;
         // now search with asked ef in lower layer
         let neighbours_heap = self.search_layer(data, pivot, ef, layer_to_search, filter);
         // go from heap of points with negative dist to a sorted vec of increasing points with > 0 distances.
@@ -1753,6 +2261,118 @@ mod tests {
 
     use super::*;
     use anndists::dist;
+
+    #[test]
+    fn merit_parent_selection_matches_full_sort_with_ties() {
+        for len in 1..40 {
+            for seed in 0..20usize {
+                let mut tree: Vec<_> = (0..len).collect();
+                tree.rotate_left(seed % len);
+                if seed % 2 == 0 {
+                    tree.reverse();
+                }
+                // Alternate unique distances and many equal distances.
+                let distances: Vec<f32> = (0..len)
+                    .map(|i| {
+                        if seed % 2 == 0 {
+                            ((i * 17 + seed * 13) % 11) as f32
+                        } else {
+                            (i * 41 + seed) as f32
+                        }
+                    })
+                    .collect();
+                for k in 0..=12 {
+                    let mut expected = tree.clone();
+                    expected.sort_unstable_by(|&a, &b| distances[a].total_cmp(&distances[b]));
+                    expected.truncate(k);
+                    assert_eq!(
+                        merit_closest_parents(&tree, k, |i| distances[i]),
+                        expected,
+                        "len={len}, seed={seed}, k={k}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Compare the optimized per-row implementation with the straightforward
+    // edge-at-a-time call to the existing HNSW selection heuristic.
+    fn check_merit_pruning_against_reference<D: Distance<f32> + Send + Sync>(distance: D) {
+        let mut h = Hnsw::<f32, D>::new(4, 100, 4, 16, distance);
+        let points: Vec<_> = (0..80)
+            .map(|i| {
+                Arc::new(Point::new(
+                    vec![(i % 7) as f32, ((i / 7) % 5) as f32, (i % 3) as f32],
+                    i,
+                    PointId(0, i as i32),
+                ))
+            })
+            .collect();
+        for keep in [false, true] {
+            h.set_keeping_pruned(keep);
+            let fast = Arc::new(Point::new(vec![0.0; 3], 100, PointId(0, 100)));
+            let reference = Arc::new(Point::new(vec![0.0; 3], 100, PointId(0, 100)));
+            for point in &points[..8] {
+                let d = h.dist_f.eval(fast.get_v(), point.get_v());
+                fast.neighbours.write()[0].push(Arc::new(PointWithOrder::new(point, d)));
+                reference.neighbours.write()[0].push(Arc::new(PointWithOrder::new(point, d)));
+            }
+            let mut additions: Vec<_> = points[8..].iter().cloned().collect();
+            additions.extend([points[8].clone(), points[1].clone(), points[30].clone()]);
+            for chunk in additions.chunks(7) {
+                let additions: Vec<_> = chunk
+                    .iter()
+                    .map(|point| (point.clone(), h.dist_f.eval(fast.get_v(), point.get_v())))
+                    .collect();
+                for (point, d) in &additions {
+                    let mut rows = reference.neighbours.write();
+                    let row = &mut rows[0];
+                    row.retain(|edge| edge.is_valid());
+                    if !row.iter().any(|edge| edge.point_ref.p_id == point.p_id) {
+                        row.push(Arc::new(PointWithOrder::new(point, *d)));
+                    }
+                    if row.len() > 8 {
+                        let mut candidates = BinaryHeap::new();
+                        for edge in row.iter() {
+                            candidates.push(Arc::new(PointWithOrder::new(
+                                &edge.point_ref,
+                                -edge.dist_to_ref,
+                            )));
+                        }
+                        let mut selected = Vec::new();
+                        h.select_neighbours(
+                            reference.get_v(),
+                            &mut candidates,
+                            8,
+                            false,
+                            0,
+                            false,
+                            &mut selected,
+                        );
+                        selected.sort_unstable();
+                        *row = selected;
+                    } else {
+                        row.sort_unstable();
+                    }
+                }
+                h.merit_add_edges(&fast, &additions, 0);
+                let edges = |source: &Arc<Point<f32>>| {
+                    source.neighbours.read()[0]
+                        .iter()
+                        .map(|edge| (edge.point_ref.p_id, edge.dist_to_ref.to_bits()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(edges(&fast), edges(&reference), "keep_pruned={keep}");
+            }
+        }
+    }
+
+    #[test]
+    fn merit_optimized_pruning_matches_reference() {
+        check_merit_pruning_against_reference(dist::DistL1 {});
+        check_merit_pruning_against_reference(dist::DistL2 {});
+        check_merit_pruning_against_reference(dist::DistHamming {});
+    }
 
     fn log_init_test() {
         let _ = env_logger::builder().is_test(true).try_init();

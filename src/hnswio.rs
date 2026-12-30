@@ -811,6 +811,8 @@ impl HnswIo {
             max_nb_connection: descr.max_nb_connection as usize,
             max_layer: NB_LAYER_MAX as usize,
             points_by_layer: Arc::new(RwLock::new(points_by_layer)),
+            origin_lookup: RwLock::new(hashbrown::HashMap::new()),
+            origin_lookup_active: std::sync::atomic::AtomicBool::new(false),
             layer_g: LayerGenerator::new_with_scale(
                 descr.max_nb_connection as usize,
                 descr.level_scale,
@@ -1103,6 +1105,7 @@ pub fn load_description(io_in: &mut dyn Read) -> Result<Description> {
 ///
 fn dump_point<T: Serialize + Clone + Sized + Send + Sync, W: Write>(
     point: &Point<T>,
+    remap: &HashMap<PointId, PointId>,
     mode: DumpMode,
     graphout: &mut BufWriter<W>,
     dataout: &mut BufWriter<W>,
@@ -1111,7 +1114,7 @@ fn dump_point<T: Serialize + Clone + Sized + Send + Sync, W: Write>(
     graphout.write_all(&MAGICPOINT.to_ne_bytes())?;
     // dump ext_id: usize , layer : u8 , rank in layer : i32
     graphout.write_all(&point.get_origin_id().to_ne_bytes())?;
-    let p_id = point.get_point_id();
+    let p_id = remap[&point.get_point_id()];
     if mode == DumpMode::Full {
         graphout.write_all(&p_id.0.to_ne_bytes())?;
         graphout.write_all(&p_id.1.to_ne_bytes())?;
@@ -1129,8 +1132,9 @@ fn dump_point<T: Serialize + Clone + Sized + Send + Sync, W: Write>(
             // dump d_id : uszie , distance : f32, layer : u8, rank in layer : i32
             graphout.write_all(&n.d_id.to_ne_bytes())?;
             if mode == DumpMode::Full {
-                graphout.write_all(&n.p_id.0.to_ne_bytes())?;
-                graphout.write_all(&n.p_id.1.to_ne_bytes())?;
+                let p_id = remap[&n.p_id];
+                graphout.write_all(&p_id.0.to_ne_bytes())?;
+                graphout.write_all(&p_id.1.to_ne_bytes())?;
             }
             graphout.write_all(&n.distance.to_ne_bytes())?;
             //                debug!("        voisins  {:?}  {:?}  {:?}", n.p_id,  n.d_id , n.distance);
@@ -1359,17 +1363,22 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync> HnswIoT for PointInd
         let dataout = &mut dumpinit.data_out;
         // dump max_layer
         let layers = self.points_by_layer.read();
+        let mut remap = HashMap::new();
+        for (layer, points) in layers.iter().enumerate() {
+            for (rank, point) in points.iter().filter(|p| p.is_live()).enumerate() {
+                remap.insert(point.get_point_id(), PointId(layer as u8, rank as i32));
+            }
+        }
         let nb_layer = layers.len() as u8;
         graphout.write_all(&nb_layer.to_ne_bytes())?;
         // dump layers from lower (most populatated to higher level)
         for i in 0..layers.len() {
-            let nb_point = layers[i].len();
+            let nb_point = layers[i].iter().filter(|p| p.is_live()).count();
             debug!("dumping layer {:?}, nb_point {:?}", i, nb_point);
             graphout.write_all(&MAGICLAYER.to_ne_bytes())?;
             graphout.write_all(&nb_point.to_ne_bytes())?;
-            for (j, ap) in layers[i].iter().enumerate() {
-                assert_eq!(ap.get_point_id(), PointId(i as u8, j as i32));
-                dump_point(ap, mode, graphout, dataout)?;
+            for point in layers[i].iter().filter(|p| p.is_live()) {
+                dump_point(point, &remap, mode, graphout, dataout)?;
             }
         }
         // dump id of entry point
@@ -1379,7 +1388,7 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + Sync> HnswIoT for PointInd
             .ok_or(anyhow!("entry point not initialized"))?;
         //let ep = ep_read.as_ref().unwrap();
         graphout.write_all(&ep.get_origin_id().to_ne_bytes())?;
-        let p_id = ep.get_point_id();
+        let p_id = remap[&ep.get_point_id()];
         if mode == DumpMode::Full {
             graphout.write_all(&p_id.0.to_ne_bytes())?;
             graphout.write_all(&p_id.1.to_ne_bytes())?;
